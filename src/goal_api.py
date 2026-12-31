@@ -6,7 +6,9 @@ secret); it is never stored in code.
 
 Verified against the real API on 2026-12-31:
 - GET /fixtures/live returns every live match in all leagues in one
-  request, so Champions League matches are filtered here by leagueId.
+  request, so the four followed leagues (leagues.py: Champions
+  League, Ligat Ha'al, Premier League, La Liga) are filtered here by
+  leagueId, still in a single request.
 - Match fields: id, leagueId, leagueName, kickoffUtc, matchStatus
   (SCHEDULED / LIVE / HALF_TIME / FINISHED observed), matchPeriod
   (NOT_STARTED / FIRST_HALF / HALF_TIME / SECOND_HALF / FINISHED
@@ -17,9 +19,14 @@ Verified against the real API on 2026-12-31:
   "awayScorer": ..., "homeAssist": ..., "awayAssist": ...,
   "score": "0 - 1"}.
 - GET /leagues/<id>/fixtures and GET /results/league/<id> return
-  current-season Champions League fixtures and results.
+  current-season fixtures and results for all four leagues. The
+  fixtures list comes back latest-first (observed 2026-12-31), so a
+  large limit is needed to reach the nearest kickoff.
+- Team name forms for the three domestic leagues were taken from
+  real results (for example "Manchester Utd", "Ath Bilbao",
+  "Hap. Ramat Gan", "H. Beer Sheva"); see teams.py aliases.
 
-Not yet verified (needs a real Champions League match night):
+Not yet verified (needs a real match night, Ligat Ha'al included):
 - The event "type" value for red cards. Only "GOAL" was observed, so
   card mapping below is defensive: any type containing "RED" is
   treated as a red card, with the player taken from the scorer/info
@@ -37,10 +44,12 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
+from .leagues import LEAGUES, LEAGUE_IDS, league_hebrew_name
 from .teams import team_id_for_api_name
 
 BASE = "https://api.goal-api.com/v1"
 # UEFA Champions League in GOAL API (apiId "3", season 2026/2027).
+# All followed leagues are configured in leagues.py.
 CHAMPIONS_LEAGUE_ID = "cmr77dw3900f5rx06j05wgzv4"
 
 
@@ -137,21 +146,28 @@ def snapshot(item):
         "events": [e for e in (_event(raw) for raw in item.get("events") or [])
                    if e],
         "league_id": item.get("leagueId"),
+        # Hebrew league name for messages; falls back to GOAL's name.
+        "league": league_hebrew_name(item.get("leagueId"),
+                                     item.get("leagueName")),
         "kickoff_utc": item.get("kickoffUtc"),
     }
 
 
-def snapshots(payload, league_id=CHAMPIONS_LEAGUE_ID):
-    """Snapshots from a GOAL response envelope, filtered to one league.
+def snapshots(payload, league_ids=LEAGUE_IDS):
+    """Snapshots from a GOAL response envelope, filtered to leagues.
 
     Accepts the real envelope {"success": true, "data": [...]} and,
-    defensively, a bare list. league_id=None keeps every league.
+    defensively, a bare list. league_ids is a set/list of GOAL league
+    ids (default: the four followed leagues), a single id string, or
+    None to keep every league.
     """
+    if isinstance(league_ids, str):
+        league_ids = {league_ids}
     items = payload.get("data") if isinstance(payload, dict) else payload
     if isinstance(items, dict):
         items = items.get("data") or []
     return [snapshot(item) for item in items or []
-            if league_id is None or item.get("leagueId") == league_id]
+            if league_ids is None or item.get("leagueId") in league_ids]
 
 
 class GoalApi:
@@ -173,27 +189,52 @@ class GoalApi:
             raise RuntimeError(
                 f"GOAL API GET {path} failed with HTTP {exc.code}") from None
 
-    def live_champions_league(self):
-        """Current live UCL fixtures as engine snapshots (one request)."""
+    def live_matches(self):
+        """Live fixtures in all followed leagues (one request total)."""
         return snapshots(self._get("/fixtures/live"))
 
-    def upcoming_champions_league(self, limit=20):
-        """Upcoming UCL fixtures, used to sleep until the next match."""
-        return snapshots(self._get(
-            f"/leagues/{CHAMPIONS_LEAGUE_ID}/fixtures?limit={limit}"))
+    def live_champions_league(self):
+        """Current live UCL fixtures only (kept for compatibility)."""
+        return snapshots(self._get("/fixtures/live"),
+                         league_ids=CHAMPIONS_LEAGUE_ID)
 
-    def recent_results(self, limit=20):
-        """Recent UCL results as snapshots (one request)."""
-        return snapshots(self._get(
-            f"/results/league/{CHAMPIONS_LEAGUE_ID}?limit={limit}"))
+    def upcoming_fixtures(self, limit=300):
+        """Upcoming fixtures in all followed leagues.
 
-    def result_for(self, fixture_id, limit=20):
+        One request per league, used only when nothing is live, to
+        sleep until the next kickoff in any league. The fixtures
+        list is latest-first, so the large limit reaches the nearest
+        matches; next_kickoff() then picks the earliest future one.
+        """
+        fixtures = []
+        for league in LEAGUES:
+            fixtures.extend(snapshots(
+                self._get(f"/leagues/{league['goal_id']}/fixtures"
+                          f"?limit={limit}"),
+                league_ids=league["goal_id"]))
+        return fixtures
+
+    def upcoming_champions_league(self, limit=300):
+        """Upcoming UCL fixtures only (kept for compatibility)."""
+        return snapshots(
+            self._get(f"/leagues/{CHAMPIONS_LEAGUE_ID}/fixtures"
+                      f"?limit={limit}"),
+            league_ids=CHAMPIONS_LEAGUE_ID)
+
+    def recent_results(self, league_id=CHAMPIONS_LEAGUE_ID, limit=20):
+        """Recent results in one league as snapshots (one request)."""
+        return snapshots(
+            self._get(f"/results/league/{league_id}?limit={limit}"),
+            league_ids=league_id)
+
+    def result_for(self, fixture_id, league_id=CHAMPIONS_LEAGUE_ID,
+                   limit=20):
         """Finished snapshot for a fixture that left the live list.
 
         Returns None when the fixture is not in recent results yet or
         is not marked finished, so the caller can retry on a later poll.
         """
-        for snap in self.recent_results(limit=limit):
+        for snap in self.recent_results(league_id=league_id, limit=limit):
             if snap["fixture_id"] == fixture_id and snap["status"] == "FT":
                 return snap
         return None

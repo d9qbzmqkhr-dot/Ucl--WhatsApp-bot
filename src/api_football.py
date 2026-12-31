@@ -50,6 +50,8 @@ class ApiFootball:
             "away": away,
             "home_team_id": team_id_for_api_name(home),
             "away_team_id": team_id_for_api_name(away),
+            "league": "ליגת האלופות",
+            "league_id": CHAMPIONS_LEAGUE_ID,
             "status": fixture["status"]["short"],
             "minute": fixture["status"].get("elapsed"),
             "home_goals": item["goals"]["home"],

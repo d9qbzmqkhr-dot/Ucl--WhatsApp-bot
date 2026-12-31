@@ -44,6 +44,7 @@ def simulate():
 
     base = {"fixture_id": 1, "home": "Real Madrid", "away": "Barcelona",
             "home_team_id": "real-madrid", "away_team_id": "barcelona",
+            "league": "ליגת האלופות",
             "home_goals": 0, "away_goals": 0, "events": []}
     timeline = [
         {**base, "status": "NS", "minute": None},
@@ -77,9 +78,13 @@ def _confirm_finished(api, engine, subs, whatsapp, known, live_ids):
     disappeared = [fid for fid in known if fid not in live_ids]
     if not disappeared:
         return []
-    # One results request confirms every finished fixture at once.
-    finals = {snap["fixture_id"]: snap for snap in api.recent_results()
-              if snap["status"] == "FT"}
+    # One results request per league with disappeared fixtures
+    # confirms every finished fixture in that league at once.
+    finals = {}
+    for league_id in {known[fid].get("league_id") for fid in disappeared}:
+        for snap in api.recent_results(league_id=league_id):
+            if snap["status"] == "FT":
+                finals[snap["fixture_id"]] = snap
     pending = []
     for fixture_id in disappeared:
         final = finals.get(fixture_id)
@@ -92,15 +97,16 @@ def _confirm_finished(api, engine, subs, whatsapp, known, live_ids):
 
 
 def _idle_sleep_seconds(api, poll_seconds):
-    """Sleep until just before the next UCL kickoff when nothing is live.
+    """Sleep until just before the next kickoff when nothing is live.
 
-    Keeps daily requests low outside match windows: one fixtures check,
-    then sleep (capped at 6 hours so schedule changes are picked up).
-    Falls back to 30 minutes when the next kickoff is unknown.
+    Keeps daily requests low outside match windows: one fixtures check
+    per followed league, then sleep (capped at 6 hours so schedule
+    changes are picked up). Falls back to 30 minutes when the next
+    kickoff is unknown.
     """
     from .goal_api import next_kickoff
     try:
-        kickoff = next_kickoff(api.upcoming_champions_league())
+        kickoff = next_kickoff(api.upcoming_fixtures())
     except Exception as exc:
         print(f"fixtures check error: {exc}")
         return 1800
@@ -139,13 +145,16 @@ def run(poll_seconds=None):
             time.sleep(poll_seconds)
 
     from .goal_api import GoalApi
+    from .leagues import LEAGUES
     api = GoalApi()
     known = {}  # fixture_id -> last live snapshot
-    print("Polling Champions League live fixtures (GOAL API)…")
+    print("Polling live fixtures in "
+          + ", ".join(league["he"] for league in LEAGUES)
+          + " (GOAL API, one request per poll)…")
     while True:
         sleep = poll_seconds
         try:
-            fixtures = api.live_champions_league()
+            fixtures = api.live_matches()
             live_ids = {f["fixture_id"] for f in fixtures}
             dispatch(engine.update(fixtures), subs, whatsapp)
             for fixture in fixtures:

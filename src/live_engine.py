@@ -4,6 +4,7 @@ A snapshot is a dict:
 {
   "fixture_id": 123, "home": "Real Madrid", "away": "Barcelona",
   "home_team_id": "real-madrid", "away_team_id": "barcelona",
+  "league": "לה ליגה", "league_id": "<goal league id>",
   "status": "NS|1H|HT|2H|FT|...", "minute": 67,
   "home_goals": 2, "away_goals": 1,
   "events": [{"type": "Goal", "minute": 23, "player": "..."},
@@ -22,6 +23,8 @@ def _base(fixture, kind):
         "away": fixture["away"],
         "home_team_id": fixture.get("home_team_id"),
         "away_team_id": fixture.get("away_team_id"),
+        "league": fixture.get("league"),
+        "league_id": fixture.get("league_id"),
         "home_goals": fixture.get("home_goals") or 0,
         "away_goals": fixture.get("away_goals") or 0,
         "minute": fixture.get("minute"),
