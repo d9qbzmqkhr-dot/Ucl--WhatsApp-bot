@@ -29,10 +29,14 @@ Verified against the real API on 2026-12-31:
   "Hap. Ramat Gan", "H. Beer Sheva"); see teams.py aliases.
 
 Not yet verified (needs a real match night, Ligat Ha'al included):
-- The event "type" value for red cards. Only "GOAL" was observed, so
-  card mapping below is defensive: any type containing "RED" is
-  treated as a red card, with the player taken from the scorer/info
-  fields if present. It may need adjusting once a real card is seen.
+- The event "type" values for yellow/red cards. Only "GOAL" was
+  observed in live data (checked again 2026-12-31), so card mapping
+  below is defensive: any type containing "RED" is a red card
+  (including a second-yellow type), any other type containing
+  "YELLOW" is a yellow card, with the player taken from the
+  scorer/info fields if present. It may need adjusting once a real
+  card is seen, and it is unknown whether GOAL API reports cards at
+  all.
 - Whether a finished match disappears from /fixtures/live at full
   time (assumed yes) and how quickly /results reflects the final
   score. main.run confirms full time through results for that reason.
@@ -110,7 +114,11 @@ def _event(raw):
     minute = raw.get("time")
     if isinstance(minute, str) and minute.isdigit():
         minute = int(minute)
-    scorer = raw.get("homeScorer") or raw.get("awayScorer")
+    # Player name: scorer fields are verified for goals; the extra
+    # fallbacks cover card events, whose shape is unverified.
+    scorer = (raw.get("homeScorer") or raw.get("awayScorer")
+              or raw.get("player") or raw.get("playerName")
+              or raw.get("name"))
     if kind == "GOAL":
         return {
             "type": "Goal",
@@ -121,10 +129,18 @@ def _event(raw):
             "score": raw.get("score"),
         }
     if "RED" in kind:
-        # Unverified type name; see module docstring.
+        # Unverified type name; see module docstring. Checked before
+        # YELLOW so a second-yellow type still counts as red.
         return {
             "type": "Card",
             "detail": "Red Card",
+            "minute": minute,
+            "player": scorer or raw.get("info"),
+        }
+    if "YELLOW" in kind:
+        return {
+            "type": "Card",
+            "detail": "Yellow Card",
             "minute": minute,
             "player": scorer or raw.get("info"),
         }

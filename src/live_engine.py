@@ -79,24 +79,26 @@ def diff_fixture(old, new):
                         event["away_goals"] = int(away)
             events.append(event)
 
-    # Red cards: new red-card events since last snapshot.
-    def reds(fixture):
+    # Cards: new yellow/red card events since last snapshot.
+    def cards(fixture, color):
         if not fixture:
             return []
         return [e for e in fixture.get("events", [])
-                if e.get("type") == "Card" and "Red" in (e.get("detail") or "")]
+                if e.get("type") == "Card"
+                and color in (e.get("detail") or "")]
 
-    old_reds, new_reds = reds(old), reds(new)
-    for red in new_reds[len(old_reds):]:
-        event = _base(new, "red_card")
-        event["minute"] = red.get("minute", event["minute"])
-        event["player"] = red.get("player")
-        events.append(event)
+    for color, kind in (("Yellow", "yellow_card"), ("Red", "red_card")):
+        old_cards, new_cards = cards(old, color), cards(new, color)
+        for card in new_cards[len(old_cards):]:
+            event = _base(new, kind)
+            event["minute"] = card.get("minute", event["minute"])
+            event["player"] = card.get("player")
+            events.append(event)
 
     # Send in match order when several changes land in one poll:
     # a late goal is announced before halftime/full time.
-    rank = {"kickoff": 0, "second_half": 1, "goal": 2, "red_card": 3,
-            "halftime": 4, "fulltime": 5}
+    rank = {"kickoff": 0, "second_half": 1, "goal": 2, "yellow_card": 3,
+            "red_card": 3, "halftime": 4, "fulltime": 5}
     events.sort(key=lambda e: rank.get(e["kind"], 6))
     return events
 

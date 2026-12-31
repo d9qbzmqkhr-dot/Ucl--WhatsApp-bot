@@ -41,6 +41,10 @@ def format_event(event) -> str:
         return f"⏸️ מחצית: {home} {score} {away}{league}"
     if kind == "second_half":
         return f"▶️ המחצית השנייה יצאה לדרך: {home} {score} {away}{league}"
+    if kind == "yellow_card":
+        player = event.get("player")
+        who = f" ל{player}" if player else ""
+        return f"🟨 כרטיס צהוב{who}. דקה {minute}: {home} {score} {away}{league}"
     if kind == "red_card":
         player = event.get("player")
         who = f" ל{player}" if player else ""

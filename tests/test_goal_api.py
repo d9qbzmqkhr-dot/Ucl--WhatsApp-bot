@@ -254,6 +254,33 @@ class LiveFlowTest(unittest.TestCase):
         self.assertEqual([e["kind"] for e in events], ["red_card"])
         self.assertIn("כרטיס אדום", messages.format_event(events[0]))
 
+    def test_yellow_card_mapping_is_defensive(self):
+        # Same unverified-type caveat as red cards. A second-yellow
+        # type must count as red, not yellow.
+        self.poll(ucl_match(matchStatus="LIVE", matchPeriod="FIRST_HALF",
+                            matchMinute="20", matchElapsed=20,
+                            homeTeamScore="0", awayTeamScore="0"))
+        yellow = {"id": "ev-yellow", "fixtureId": "fixture-1",
+                  "time": "23", "type": "YELLOW_CARD",
+                  "homeScorer": None, "awayScorer": "Some Player",
+                  "info": None}
+        events = self.poll(ucl_match(
+            matchStatus="LIVE", matchPeriod="FIRST_HALF",
+            matchMinute="24", matchElapsed=24,
+            homeTeamScore="0", awayTeamScore="0", events=[yellow]))
+        self.assertEqual([e["kind"] for e in events], ["yellow_card"])
+        self.assertIn("🟨 כרטיס צהוב לSome Player",
+                      messages.format_event(events[0]))
+        second = dict(yellow, id="ev-second", time="70",
+                      type="YELLOW_RED_CARD")
+        events = self.poll(ucl_match(
+            matchStatus="LIVE", matchPeriod="SECOND_HALF",
+            matchMinute="71", matchElapsed=71,
+            homeTeamScore="0", awayTeamScore="0",
+            events=[yellow, second]))
+        self.assertEqual([e["kind"] for e in events],
+                         ["second_half", "red_card"])
+
 
 class MultiLeagueFlowTest(unittest.TestCase):
     def setUp(self):
