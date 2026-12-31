@@ -1,0 +1,242 @@
+"""Tests for the GOAL API client + live engine integration.
+
+Payloads mirror the real GOAL API structure verified on 2026-12-31
+(field names, string scores, GOAL events with scorer/assist/minute).
+Run: python3 -m unittest discover -s tests -v
+"""
+
+import copy
+import os
+import sys
+import tempfile
+import unittest
+import unittest.mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from src import goal_api, messages
+from src.goal_api import CHAMPIONS_LEAGUE_ID, snapshots
+from src.live_engine import LiveEngine
+from src.main import dispatch
+from src.subscriptions import Subscriptions
+from src.teams import team_id_for_api_name
+from src.whatsapp import ConsoleWhatsApp
+
+
+def ucl_match(**overrides):
+    """One Champions League match in real GOAL API shape."""
+    match = {
+        "id": "fixture-1",
+        "leagueId": CHAMPIONS_LEAGUE_ID,
+        "leagueName": "UEFA Champions League - League Phase",
+        "leagueYear": "2026/2027",
+        "matchDate": "2027-01-27",
+        "kickoffUtc": "2027-01-27T20:00:00.000Z",
+        "matchStatus": "SCHEDULED",
+        "matchPeriod": "NOT_STARTED",
+        "matchMinute": "Not Started",
+        "matchElapsed": None,
+        "homeTeamName": "Arsenal",
+        "awayTeamName": "Real Madrid",
+        "homeTeam": {"id": "t1", "name": "Arsenal FC"},
+        "awayTeam": {"id": "t2", "name": "Real Madrid"},
+        "homeTeamScore": None,
+        "awayTeamScore": None,
+        "events": [],
+    }
+    match.update(overrides)
+    return match
+
+
+def goal_event(minute, scorer, score, home=True):
+    return {
+        "id": f"ev-{minute}-{scorer}",
+        "fixtureId": "fixture-1",
+        "time": str(minute),
+        "type": "GOAL",
+        "homeScorer": scorer if home else None,
+        "awayScorer": None if home else scorer,
+        "homeAssist": "A. Assist" if home else None,
+        "awayAssist": None if home else "A. Assist",
+        "score": score,
+        "info": None,
+    }
+
+
+def live_payload(matches):
+    return {"success": True, "data": matches, "count": len(matches)}
+
+
+class SnapshotMappingTest(unittest.TestCase):
+    def test_filters_to_champions_league(self):
+        other = ucl_match(id="other", leagueId="some-other-league",
+                          leagueName="Premier League")
+        result = snapshots(live_payload([ucl_match(), other]))
+        self.assertEqual([s["fixture_id"] for s in result], ["fixture-1"])
+
+    def test_status_minute_score_mapping(self):
+        cases = [
+            ({"matchStatus": "SCHEDULED", "matchPeriod": "NOT_STARTED",
+              "matchMinute": "Not Started", "matchElapsed": None}, "NS", None),
+            ({"matchStatus": "LIVE", "matchPeriod": "FIRST_HALF",
+              "matchMinute": "23", "matchElapsed": 23}, "1H", 23),
+            ({"matchStatus": "LIVE", "matchPeriod": "FIRST_HALF",
+              "matchMinute": "45+", "matchElapsed": 45}, "1H", 45),
+            ({"matchStatus": "HALF_TIME", "matchPeriod": "HALF_TIME",
+              "matchMinute": "Half Time", "matchElapsed": 45}, "HT", 45),
+            ({"matchStatus": "LIVE", "matchPeriod": "SECOND_HALF",
+              "matchMinute": "67", "matchElapsed": 67}, "2H", 67),
+            ({"matchStatus": "FINISHED", "matchPeriod": "FINISHED",
+              "matchMinute": "Finished", "matchElapsed": None}, "FT", None),
+        ]
+        for overrides, status, minute in cases:
+            snap = snapshots(live_payload([ucl_match(
+                homeTeamScore="2", awayTeamScore="1", **overrides)]))[0]
+            self.assertEqual(snap["status"], status, overrides)
+            self.assertEqual(snap["minute"], minute, overrides)
+            self.assertEqual((snap["home_goals"], snap["away_goals"]), (2, 1))
+            self.assertEqual(snap["home_team_id"], "arsenal")
+            self.assertEqual(snap["away_team_id"], "real-madrid")
+
+    def test_goal_event_mapping(self):
+        snap = snapshots(live_payload([ucl_match(
+            matchStatus="LIVE", matchPeriod="FIRST_HALF",
+            matchMinute="23", matchElapsed=23,
+            homeTeamScore="1", awayTeamScore="0",
+            events=[goal_event(23, "B. Saka", "1 - 0")])]))[0]
+        self.assertEqual(snap["events"], [{
+            "type": "Goal", "minute": 23, "player": "B. Saka",
+            "assist": "A. Assist", "detail": None, "score": "1 - 0"}])
+
+    def test_goal_team_name_variants(self):
+        # Name forms observed in real GOAL API responses.
+        self.assertEqual(team_id_for_api_name("Atl. Madrid"), "atletico")
+        self.assertEqual(team_id_for_api_name("Atlético de Madrid"),
+                         "atletico")
+        self.assertEqual(team_id_for_api_name("Dortmund"), "dortmund")
+        self.assertEqual(team_id_for_api_name("Internazionale"), "inter")
+        self.assertEqual(team_id_for_api_name("Arsenal FC"), "arsenal")
+        self.assertEqual(team_id_for_api_name("Bayern München"), "bayern")
+        self.assertEqual(team_id_for_api_name("Barcelona"), "barcelona")
+
+
+class LiveFlowTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.subs = Subscriptions(
+            path=os.path.join(self.tmp.name, "subs.json"))
+        self.subs.subscribe("972501111111", "real-madrid")
+        self.subs.subscribe("972503333333", "liverpool")
+        self.whatsapp = ConsoleWhatsApp()
+        self.engine = LiveEngine()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def poll(self, match):
+        events = self.engine.update(snapshots(live_payload([match])))
+        dispatch(events, self.subs, self.whatsapp)
+        return events
+
+    def test_full_match_hebrew_messages_and_team_filter(self):
+        goal = goal_event(23, "B. Saka", "1 - 0")
+        timeline = [
+            ucl_match(),
+            ucl_match(matchStatus="LIVE", matchPeriod="FIRST_HALF",
+                      matchMinute="1", matchElapsed=1,
+                      homeTeamScore="0", awayTeamScore="0"),
+            ucl_match(matchStatus="LIVE", matchPeriod="FIRST_HALF",
+                      matchMinute="23", matchElapsed=23,
+                      homeTeamScore="1", awayTeamScore="0", events=[goal]),
+            ucl_match(matchStatus="HALF_TIME", matchPeriod="HALF_TIME",
+                      matchMinute="Half Time", matchElapsed=45,
+                      homeTeamScore="1", awayTeamScore="0", events=[goal]),
+            ucl_match(matchStatus="LIVE", matchPeriod="SECOND_HALF",
+                      matchMinute="46", matchElapsed=46,
+                      homeTeamScore="1", awayTeamScore="0", events=[goal]),
+            ucl_match(matchStatus="FINISHED", matchPeriod="FINISHED",
+                      matchMinute="Finished", matchElapsed=None,
+                      homeTeamScore="1", awayTeamScore="0", events=[goal]),
+        ]
+        kinds = []
+        for match in timeline:
+            kinds += [e["kind"] for e in self.poll(match)]
+        self.assertEqual(kinds, ["kickoff", "goal", "halftime",
+                                 "second_half", "fulltime"])
+
+        texts = [text for _phone, text in self.whatsapp.sent]
+        self.assertIn("⚽ גול! (B. Saka) דקה 23: ארסנל 1–0 ריאל מדריד",
+                      texts)
+        self.assertIn("🏁 סיום: ארסנל 1–0 ריאל מדריד", texts)
+        # Only the Real Madrid follower is notified, never Liverpool's.
+        self.assertEqual({phone for phone, _ in self.whatsapp.sent},
+                         {"972501111111"})
+
+    def test_two_goals_between_polls_keep_their_scorers(self):
+        self.poll(ucl_match(matchStatus="LIVE", matchPeriod="FIRST_HALF",
+                            matchMinute="10", matchElapsed=10,
+                            homeTeamScore="0", awayTeamScore="0"))
+        events = self.poll(ucl_match(
+            matchStatus="LIVE", matchPeriod="FIRST_HALF",
+            matchMinute="23", matchElapsed=23,
+            homeTeamScore="1", awayTeamScore="1",
+            events=[goal_event(20, "B. Saka", "1 - 0"),
+                    goal_event(23, "K. Mbappé", "1 - 1", home=False)]))
+        goals = [e for e in events if e["kind"] == "goal"]
+        self.assertEqual([(g["scorer"], g["minute"]) for g in goals],
+                         [("B. Saka", 20), ("K. Mbappé", 23)])
+        self.assertEqual([(g["home_goals"], g["away_goals"]) for g in goals],
+                         [(1, 0), (1, 1)])
+
+    def test_late_goal_seen_at_fulltime_announced_before_fulltime(self):
+        self.poll(ucl_match(matchStatus="LIVE", matchPeriod="SECOND_HALF",
+                            matchMinute="88", matchElapsed=88,
+                            homeTeamScore="0", awayTeamScore="0"))
+        events = self.poll(ucl_match(
+            matchStatus="FINISHED", matchPeriod="FINISHED",
+            matchMinute="Finished", matchElapsed=None,
+            homeTeamScore="0", awayTeamScore="1",
+            events=[goal_event(90, "K. Mbappé", "0 - 1", home=False)]))
+        self.assertEqual([e["kind"] for e in events], ["goal", "fulltime"])
+        self.assertEqual(messages.format_event(events[0]),
+                         "⚽ גול! (K. Mbappé) דקה 90: ארסנל 0–1 ריאל מדריד")
+
+    def test_red_card_mapping_is_defensive(self):
+        # The real red-card event type is unverified; any type
+        # containing "RED" must at least not crash and should notify.
+        self.poll(ucl_match(matchStatus="LIVE", matchPeriod="SECOND_HALF",
+                            matchMinute="50", matchElapsed=50,
+                            homeTeamScore="0", awayTeamScore="0"))
+        red = {"id": "ev-red", "fixtureId": "fixture-1", "time": "55",
+               "type": "RED_CARD", "homeScorer": "Some Player",
+               "awayScorer": None, "info": None}
+        events = self.poll(ucl_match(
+            matchStatus="LIVE", matchPeriod="SECOND_HALF",
+            matchMinute="56", matchElapsed=56,
+            homeTeamScore="0", awayTeamScore="0", events=[red]))
+        self.assertEqual([e["kind"] for e in events], ["red_card"])
+        self.assertIn("כרטיס אדום", messages.format_event(events[0]))
+
+
+class ClientTest(unittest.TestCase):
+    def test_missing_key_raises(self):
+        env = dict(os.environ)
+        env.pop("GOAL_API_KEY", None)
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(RuntimeError):
+                goal_api.GoalApi()
+
+    def test_next_kickoff(self):
+        from datetime import datetime, timezone
+        fixtures = snapshots(live_payload([
+            ucl_match(),
+            ucl_match(id="fixture-2",
+                      kickoffUtc="2027-01-28T20:00:00.000Z"),
+        ]))
+        now = datetime(2027, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(goal_api.next_kickoff(fixtures, now=now),
+                         datetime(2027, 1, 27, 20, tzinfo=timezone.utc))
+
+
+if __name__ == "__main__":
+    unittest.main()

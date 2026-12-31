@@ -3,10 +3,16 @@
   python3 -m src.main simulate   # fake match, prints messages (no keys)
   python3 -m src.main run        # live polling + WhatsApp sending
   python3 -m src.main webhook    # receive subscribe/unsubscribe messages
+
+Live data comes from GOAL API by default (GOAL_API_KEY). Set
+DATA_SOURCE=api-football to use the old API-Football client instead.
+POLL_SECONDS overrides the in-match polling interval.
 """
 
+import os
 import sys
 import time
+from datetime import datetime, timezone
 
 from . import messages
 from .live_engine import LiveEngine
@@ -60,24 +66,97 @@ def simulate():
         dispatch(engine.update([snapshot]), subs, whatsapp)
 
 
-def run(poll_seconds=45):
-    from .api_football import ApiFootball
+def _confirm_finished(api, engine, subs, whatsapp, known, live_ids):
+    """Full-time events for fixtures that disappeared from the live list.
+
+    GOAL API live polling only returns matches still playing, so a
+    fixture that vanishes is confirmed against recent results before
+    a full-time message is sent. Unconfirmed fixtures stay in `known`
+    and are retried on the next poll. Returns ids still unconfirmed.
+    """
+    disappeared = [fid for fid in known if fid not in live_ids]
+    if not disappeared:
+        return []
+    # One results request confirms every finished fixture at once.
+    finals = {snap["fixture_id"]: snap for snap in api.recent_results()
+              if snap["status"] == "FT"}
+    pending = []
+    for fixture_id in disappeared:
+        final = finals.get(fixture_id)
+        if final is None:
+            pending.append(fixture_id)
+            continue
+        dispatch(engine.update([final]), subs, whatsapp)
+        del known[fixture_id]
+    return pending
+
+
+def _idle_sleep_seconds(api, poll_seconds):
+    """Sleep until just before the next UCL kickoff when nothing is live.
+
+    Keeps daily requests low outside match windows: one fixtures check,
+    then sleep (capped at 6 hours so schedule changes are picked up).
+    Falls back to 30 minutes when the next kickoff is unknown.
+    """
+    from .goal_api import next_kickoff
+    try:
+        kickoff = next_kickoff(api.upcoming_champions_league())
+    except Exception as exc:
+        print(f"fixtures check error: {exc}")
+        return 1800
+    if kickoff is None:
+        return 1800
+    seconds = (kickoff - datetime.now(timezone.utc)).total_seconds() - 120
+    return max(poll_seconds, min(seconds, 6 * 3600))
+
+
+def run(poll_seconds=None):
     from .whatsapp import WhatsApp
 
-    api = ApiFootball()
+    source = os.environ.get("DATA_SOURCE", "goal").lower()
+    if poll_seconds is None:
+        # 180s in-match respects even a 100 requests/day limit for one
+        # match evening; raise/lower with POLL_SECONDS once the
+        # enforced GOAL API limit is known.
+        poll_seconds = int(os.environ.get("POLL_SECONDS", "180"))
     whatsapp = WhatsApp()
     subs = Subscriptions()
     engine = LiveEngine()
-    print("Polling Champions League live fixtures…")
+
+    if source == "api-football":
+        from .api_football import ApiFootball
+        api = ApiFootball()
+        print("Polling Champions League live fixtures (API-Football)…")
+        while True:
+            try:
+                fixtures = api.live_champions_league()
+                for fixture in fixtures:
+                    fixture["events"] = api.fixture_events(
+                        fixture["fixture_id"])
+                dispatch(engine.update(fixtures), subs, whatsapp)
+            except Exception as exc:  # keep the loop alive on API hiccups
+                print(f"poll error: {exc}")
+            time.sleep(poll_seconds)
+
+    from .goal_api import GoalApi
+    api = GoalApi()
+    known = {}  # fixture_id -> last live snapshot
+    print("Polling Champions League live fixtures (GOAL API)…")
     while True:
+        sleep = poll_seconds
         try:
             fixtures = api.live_champions_league()
-            for fixture in fixtures:
-                fixture["events"] = api.fixture_events(fixture["fixture_id"])
+            live_ids = {f["fixture_id"] for f in fixtures}
             dispatch(engine.update(fixtures), subs, whatsapp)
+            for fixture in fixtures:
+                known[fixture["fixture_id"]] = fixture
+            pending = _confirm_finished(
+                api, engine, subs, whatsapp, known, live_ids)
+            if not fixtures and not pending:
+                sleep = _idle_sleep_seconds(api, poll_seconds)
         except Exception as exc:  # keep the loop alive on API hiccups
             print(f"poll error: {exc}")
-        time.sleep(poll_seconds)
+        time.sleep(sleep)
 
 
 def webhook():

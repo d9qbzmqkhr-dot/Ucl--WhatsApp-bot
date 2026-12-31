@@ -1,8 +1,12 @@
 """Team catalog: Hebrew names and aliases users can type to subscribe.
 
 Matching is by normalized alias, so "ריאל", "ריאל מדריד" and "Real Madrid"
-all resolve to the same team. `api_name` is the name API-Football uses,
-used to match fixtures to subscriptions.
+all resolve to the same team. `api_name` is the name API-Football uses;
+aliases also include the name forms GOAL API uses (observed 2026-12-31,
+for example "Atl. Madrid", "Atlético de Madrid", "Dortmund",
+"Internazionale", "Arsenal FC", "Bayern München"), so fixtures from
+either source match subscriptions. Normalization ignores case,
+diacritics and punctuation.
 """
 
 TEAMS = [
@@ -15,19 +19,19 @@ TEAMS = [
     {"id": "liverpool", "he": "ליברפול", "api_name": "Liverpool",
      "aliases": ["ליברפול", "liverpool"]},
     {"id": "arsenal", "he": "ארסנל", "api_name": "Arsenal",
-     "aliases": ["ארסנל", "arsenal"]},
+     "aliases": ["ארסנל", "arsenal", "arsenal fc"]},
     {"id": "bayern", "he": "באיירן מינכן", "api_name": "Bayern Munich",
-     "aliases": ["באיירן", "באיירן מינכן", "bayern"]},
+     "aliases": ["באיירן", "באיירן מינכן", "bayern", "bayern munchen"]},
     {"id": "psg", "he": "פריז סן ז'רמן", "api_name": "Paris Saint Germain",
-     "aliases": ["פריז", "פסז", "psg", "paris"]},
+     "aliases": ["פריז", "פסז", "psg", "paris", "paris saint-germain"]},
     {"id": "inter", "he": "אינטר", "api_name": "Inter",
-     "aliases": ["אינטר", "inter"]},
+     "aliases": ["אינטר", "inter", "internazionale"]},
     {"id": "milan", "he": "מילאן", "api_name": "AC Milan",
      "aliases": ["מילאן", "milan", "ac milan"]},
     {"id": "juventus", "he": "יובנטוס", "api_name": "Juventus",
      "aliases": ["יובנטוס", "יובה", "juventus"]},
     {"id": "atletico", "he": "אתלטיקו מדריד", "api_name": "Atletico Madrid",
-     "aliases": ["אתלטיקו", "אתלטיקו מדריד", "atletico"]},
+     "aliases": ["אתלטיקו", "אתלטיקו מדריד", "atletico", "atl madrid", "atletico de madrid"]},
     {"id": "dortmund", "he": "דורטמונד", "api_name": "Borussia Dortmund",
      "aliases": ["דורטמונד", "dortmund"]},
     {"id": "chelsea", "he": "צ'לסי", "api_name": "Chelsea",
@@ -52,7 +56,12 @@ _BY_ID = {t["id"]: t for t in TEAMS}
 
 
 def _norm(text: str) -> str:
-    return " ".join(text.strip().lower().replace("'", "").replace("׳", "").split())
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text or "")
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = text.lower().replace("'", "").replace("׳", "")
+    text = "".join(c if c.isalnum() else " " for c in text)
+    return " ".join(text.split())
 
 
 _ALIAS_INDEX = {}
@@ -72,5 +81,5 @@ def team_by_id(team_id: str):
 
 
 def team_id_for_api_name(api_name: str):
-    """Map an API-Football team name to our team id, or None if unknown."""
+    """Map a data-source team name to our team id, or None if unknown."""
     return _ALIAS_INDEX.get(_norm(api_name))

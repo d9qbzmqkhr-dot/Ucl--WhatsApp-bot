@@ -1,0 +1,218 @@
+"""GOAL API client (goal-api.com). Default live data source.
+
+Base: https://api.goal-api.com/v1, auth: Authorization: Bearer <key>.
+The key is read from the GOAL_API_KEY environment variable (deployment
+secret); it is never stored in code.
+
+Verified against the real API on 2026-12-31:
+- GET /fixtures/live returns every live match in all leagues in one
+  request, so Champions League matches are filtered here by leagueId.
+- Match fields: id, leagueId, leagueName, kickoffUtc, matchStatus
+  (SCHEDULED / LIVE / HALF_TIME / FINISHED observed), matchPeriod
+  (NOT_STARTED / FIRST_HALF / HALF_TIME / SECOND_HALF / FINISHED
+  observed), matchMinute ("45+", "Half Time", ...), matchElapsed,
+  homeTeamName / awayTeamName, homeTeamScore / awayTeamScore
+  (strings or null), and events.
+- Goal events: {"time": "39", "type": "GOAL", "homeScorer": ...,
+  "awayScorer": ..., "homeAssist": ..., "awayAssist": ...,
+  "score": "0 - 1"}.
+- GET /leagues/<id>/fixtures and GET /results/league/<id> return
+  current-season Champions League fixtures and results.
+
+Not yet verified (needs a real Champions League match night):
+- The event "type" value for red cards. Only "GOAL" was observed, so
+  card mapping below is defensive: any type containing "RED" is
+  treated as a red card, with the player taken from the scorer/info
+  fields if present. It may need adjusting once a real card is seen.
+- Whether a finished match disappears from /fixtures/live at full
+  time (assumed yes) and how quickly /results reflects the final
+  score. main.run confirms full time through results for that reason.
+- Team name variants beyond the ones observed (see teams.py aliases).
+"""
+
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+from .teams import team_id_for_api_name
+
+BASE = "https://api.goal-api.com/v1"
+# UEFA Champions League in GOAL API (apiId "3", season 2026/2027).
+CHAMPIONS_LEAGUE_ID = "cmr77dw3900f5rx06j05wgzv4"
+
+
+def _int_or_none(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _minute(item):
+    """Elapsed minute as int, from matchElapsed or matchMinute text."""
+    elapsed = _int_or_none(item.get("matchElapsed"))
+    if elapsed is not None:
+        return elapsed
+    match = re.match(r"\s*(\d+)", str(item.get("matchMinute") or ""))
+    return int(match.group(1)) if match else None
+
+
+def _status(item):
+    """Map GOAL matchStatus/matchPeriod to the engine status codes."""
+    status = (item.get("matchStatus") or "").upper()
+    period = (item.get("matchPeriod") or "").upper()
+    if status == "SCHEDULED" or period == "NOT_STARTED":
+        return "NS"
+    if status == "HALF_TIME" or period == "HALF_TIME":
+        return "HT"
+    if status == "FINISHED" or period == "FINISHED":
+        return "FT"
+    if status == "LIVE":
+        if period == "SECOND_HALF":
+            return "2H"
+        if period == "FIRST_HALF":
+            return "1H"
+        # Period missing/unknown: fall back to the clock.
+        minute = _minute(item)
+        return "2H" if minute and minute > 45 else "1H"
+    return status or "NS"
+
+
+def _team_id(item, side):
+    """Resolve a team to our catalog id, trying both name forms."""
+    names = [item.get(f"{side}TeamName"),
+             (item.get(f"{side}Team") or {}).get("name")]
+    for name in names:
+        if name:
+            team_id = team_id_for_api_name(name)
+            if team_id:
+                return team_id
+    return None
+
+
+def _event(raw):
+    """Map one GOAL event to the engine event shape, or None to skip."""
+    kind = (raw.get("type") or "").upper()
+    minute = raw.get("time")
+    if isinstance(minute, str) and minute.isdigit():
+        minute = int(minute)
+    scorer = raw.get("homeScorer") or raw.get("awayScorer")
+    if kind == "GOAL":
+        return {
+            "type": "Goal",
+            "minute": minute,
+            "player": scorer,
+            "assist": raw.get("homeAssist") or raw.get("awayAssist"),
+            "detail": raw.get("info"),
+            "score": raw.get("score"),
+        }
+    if "RED" in kind:
+        # Unverified type name; see module docstring.
+        return {
+            "type": "Card",
+            "detail": "Red Card",
+            "minute": minute,
+            "player": scorer or raw.get("info"),
+        }
+    return None
+
+
+def snapshot(item):
+    """One GOAL match dict -> engine snapshot dict."""
+    return {
+        "fixture_id": item["id"],
+        "home": item.get("homeTeamName")
+                or (item.get("homeTeam") or {}).get("name"),
+        "away": item.get("awayTeamName")
+                or (item.get("awayTeam") or {}).get("name"),
+        "home_team_id": _team_id(item, "home"),
+        "away_team_id": _team_id(item, "away"),
+        "status": _status(item),
+        "minute": _minute(item),
+        "home_goals": _int_or_none(item.get("homeTeamScore")) or 0,
+        "away_goals": _int_or_none(item.get("awayTeamScore")) or 0,
+        "events": [e for e in (_event(raw) for raw in item.get("events") or [])
+                   if e],
+        "league_id": item.get("leagueId"),
+        "kickoff_utc": item.get("kickoffUtc"),
+    }
+
+
+def snapshots(payload, league_id=CHAMPIONS_LEAGUE_ID):
+    """Snapshots from a GOAL response envelope, filtered to one league.
+
+    Accepts the real envelope {"success": true, "data": [...]} and,
+    defensively, a bare list. league_id=None keeps every league.
+    """
+    items = payload.get("data") if isinstance(payload, dict) else payload
+    if isinstance(items, dict):
+        items = items.get("data") or []
+    return [snapshot(item) for item in items or []
+            if league_id is None or item.get("leagueId") == league_id]
+
+
+class GoalApi:
+    def __init__(self, api_key=None):
+        self.api_key = api_key or os.environ.get("GOAL_API_KEY")
+        if not self.api_key:
+            raise RuntimeError("Missing GOAL_API_KEY environment variable")
+
+    def _get(self, path):
+        req = urllib.request.Request(
+            BASE + path,
+            headers={"Authorization": f"Bearer {self.api_key}",
+                     "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as exc:
+            # Never include the key or request headers in errors.
+            raise RuntimeError(
+                f"GOAL API GET {path} failed with HTTP {exc.code}") from None
+
+    def live_champions_league(self):
+        """Current live UCL fixtures as engine snapshots (one request)."""
+        return snapshots(self._get("/fixtures/live"))
+
+    def upcoming_champions_league(self, limit=20):
+        """Upcoming UCL fixtures, used to sleep until the next match."""
+        return snapshots(self._get(
+            f"/leagues/{CHAMPIONS_LEAGUE_ID}/fixtures?limit={limit}"))
+
+    def recent_results(self, limit=20):
+        """Recent UCL results as snapshots (one request)."""
+        return snapshots(self._get(
+            f"/results/league/{CHAMPIONS_LEAGUE_ID}?limit={limit}"))
+
+    def result_for(self, fixture_id, limit=20):
+        """Finished snapshot for a fixture that left the live list.
+
+        Returns None when the fixture is not in recent results yet or
+        is not marked finished, so the caller can retry on a later poll.
+        """
+        for snap in self.recent_results(limit=limit):
+            if snap["fixture_id"] == fixture_id and snap["status"] == "FT":
+                return snap
+        return None
+
+
+def next_kickoff(fixtures, now=None):
+    """Earliest future kickoff (aware datetime) among snapshots, or None."""
+    now = now or datetime.now(timezone.utc)
+    kickoffs = []
+    for fixture in fixtures:
+        raw = fixture.get("kickoff_utc")
+        if not raw:
+            continue
+        try:
+            kickoff = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if kickoff.tzinfo is None:
+            kickoff = kickoff.replace(tzinfo=timezone.utc)
+        if kickoff > now:
+            kickoffs.append(kickoff)
+    return min(kickoffs) if kickoffs else None
