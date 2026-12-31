@@ -20,8 +20,10 @@ Verified against the real API on 2026-12-31:
   "score": "0 - 1"}.
 - GET /leagues/<id>/fixtures and GET /results/league/<id> return
   current-season fixtures and results for all four leagues. The
-  fixtures list comes back latest-first (observed 2026-12-31), so a
-  large limit is needed to reach the nearest kickoff.
+  fixtures list comes back latest-first and limit above 100 is
+  rejected with HTTP 400 (both observed 2026-12-31), so the nearest
+  kickoff is found through GET /fixtures/date/<YYYY-MM-DD> instead,
+  scanning forward day by day.
 - Team name forms for the three domestic leagues were taken from
   real results (for example "Manchester Utd", "Ath Bilbao",
   "Hap. Ramat Gan", "H. Beer Sheva"); see teams.py aliases.
@@ -42,7 +44,7 @@ import os
 import re
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .leagues import LEAGUES, LEAGUE_IDS, league_hebrew_name
 from .teams import team_id_for_api_name
@@ -198,27 +200,36 @@ class GoalApi:
         return snapshots(self._get("/fixtures/live"),
                          league_ids=CHAMPIONS_LEAGUE_ID)
 
-    def upcoming_fixtures(self, limit=300):
-        """Upcoming fixtures in all followed leagues.
+    def upcoming_fixtures(self, days=7, now=None):
+        """Fixtures on the next day that has a followed-league match.
 
-        One request per league, used only when nothing is live, to
-        sleep until the next kickoff in any league. The fixtures
-        list is latest-first, so the large limit reaches the nearest
-        matches; next_kickoff() then picks the earliest future one.
+        Used only when nothing is live, to sleep until the next
+        kickoff in any league. Scans /fixtures/date/<day> forward
+        from today (UTC), one request per day, and stops at the
+        first day with a future kickoff in a followed league, so a
+        normal match week costs one or two requests. Returns that
+        day's followed-league snapshots; next_kickoff() then picks
+        the earliest future one. Empty when no match is found within
+        the scan window.
         """
-        fixtures = []
-        for league in LEAGUES:
-            fixtures.extend(snapshots(
-                self._get(f"/leagues/{league['goal_id']}/fixtures"
-                          f"?limit={limit}"),
-                league_ids=league["goal_id"]))
-        return fixtures
+        now = now or datetime.now(timezone.utc)
+        for offset in range(days + 1):
+            day = (now + timedelta(days=offset)).strftime("%Y-%m-%d")
+            fixtures = snapshots(
+                self._get(f"/fixtures/date/{day}?limit=100"))
+            if next_kickoff(fixtures, now=now):
+                return fixtures
+        return []
 
-    def upcoming_champions_league(self, limit=300):
-        """Upcoming UCL fixtures only (kept for compatibility)."""
+    def upcoming_champions_league(self, limit=100):
+        """Upcoming UCL fixtures only (kept for compatibility).
+
+        Note the league fixtures list is latest-first, so this is
+        not the nearest matches; use upcoming_fixtures() for those.
+        """
         return snapshots(
             self._get(f"/leagues/{CHAMPIONS_LEAGUE_ID}/fixtures"
-                      f"?limit={limit}"),
+                      f"?limit={min(limit, 100)}"),
             league_ids=CHAMPIONS_LEAGUE_ID)
 
     def recent_results(self, league_id=CHAMPIONS_LEAGUE_ID, limit=20):

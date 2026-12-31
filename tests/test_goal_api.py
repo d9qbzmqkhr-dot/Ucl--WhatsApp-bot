@@ -426,6 +426,32 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(goal_api.next_kickoff(fixtures, now=now),
                          datetime(2027, 1, 27, 20, tzinfo=timezone.utc))
 
+    def test_upcoming_fixtures_scans_by_date(self):
+        # limit above 100 is rejected by GOAL API (HTTP 400, observed
+        # 2026-12-31), so the next kickoff is found via the date
+        # endpoint, stopping at the first day with a future match.
+        from datetime import datetime, timezone
+        api = goal_api.GoalApi(api_key="test-key")
+        calls = []
+
+        def fake_get(path):
+            calls.append(path)
+            if "2027-01-02" in path:
+                return live_payload([league_match(
+                    LIGAT_HAAL_ID, "Ligat Ha'al",
+                    "Sakhnin", "Hapoel Haifa",
+                    matchDate="2027-01-02",
+                    kickoffUtc="2027-01-02T16:00:00.000Z")])
+            return live_payload([])
+
+        api._get = fake_get
+        now = datetime(2026, 12, 31, 14, tzinfo=timezone.utc)
+        fixtures = api.upcoming_fixtures(now=now)
+        self.assertEqual([f["league"] for f in fixtures], ["ליגת העל"])
+        self.assertEqual(goal_api.next_kickoff(fixtures, now=now),
+                         datetime(2027, 1, 2, 16, tzinfo=timezone.utc))
+        self.assertTrue(all("limit=100" in c for c in calls))
+
 
 if __name__ == "__main__":
     unittest.main()
